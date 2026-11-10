@@ -2,12 +2,13 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { createClient } from "@/lib/supabase";
+import AddLivePlan from "./AddLivePlan";
 import { STATS, rowStat, rowFetchedAt, planExportRows, lineToMetrics, currentLinks, type LinkMetrics, type MetricsByLink, type MissingKind, type StatsLine } from "@/lib/live-plan-metrics";
 import { fetchPlanStats, NO_ANSWER } from "@/lib/live-plan-stats-client";
 import {
   Radar, Loader2, ExternalLink, ShieldCheck, Wallet, Lock, Search,
   CheckCircle2, Circle, Link2, AlertTriangle, FileSpreadsheet, Download, CloudUpload, RefreshCw, RotateCcw,
-  XCircle, EyeOff, MinusCircle, Clock,
+  XCircle, EyeOff, MinusCircle, Clock, Plus, CalendarDays,
 } from "lucide-react";
 
 const supabase = createClient();
@@ -35,6 +36,9 @@ interface Item {
 
 interface Plan {
   id: string;
+  source?: string;
+  month?: string;
+  client_id?: string;
   source_file_name?: string;
   summary?: Record<string, unknown>;
   created_at: string;
@@ -100,6 +104,12 @@ function MissingStat({ kind }: { kind: MissingKind }) {
   );
 }
 
+const planMonth = (p: { month?: string; created_at: string }) => p.month || p.created_at.slice(0, 7);
+
+function fmtMonth(ym: string) {
+  return new Date(ym + "-01T00:00:00").toLocaleDateString("en-IN", { month: "short", year: "numeric" });
+}
+
 function normaliseUrl(raw: string) {
   const v = raw.trim();
   if (!v) return "";
@@ -133,33 +143,59 @@ export default function LiveMediaPlans({ userId, isAdmin, canVerify, embedded }:
   const pendingRef = useRef(pending); // Lets the timed read skip links being fetched without restarting its timer.
   const [readTick, setReadTick] = useState(0);
   const [savingToDrive, setSavingToDrive] = useState(false);
+  const [monthFilter, setMonthFilter] = useState("");
+  const [showAdd, setShowAdd] = useState(false);
+  const [newPage, setNewPage] = useState({ handle_name: "", page_link: "", followers: "", quantity: "1", category: "" });
+  const [addingPage, setAddingPage] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (selectBrief?: string) => {
     setLoading(true);
     const { data, error } = await supabase
       .from("client_briefs")
-      .select("id, brand_name, status, media_plans(id, source, source_file_name, summary, created_at, media_plan_items(*))")
+      .select("id, brand_name, status, media_plans(id, source, month, client_id, source_file_name, summary, created_at, media_plan_items(*))")
       .in("status", ["approved", "live"])
       .order("updated_at", { ascending: false });
     if (error) setError(error.message);
-    // Only briefs that actually carry an uploaded plan with line items
     const list = ((data || []) as unknown as Brief[])
       .map(b => ({
         ...b,
         media_plans: (b.media_plans || [])
-          .filter(p => (p as unknown as { source?: string }).source === "upload" && (p.media_plan_items || []).length > 0)
-          .map(p => ({ ...p, media_plan_items: p.media_plan_items.map(i => ({ ...i, live_links: Array.isArray(i.live_links) ? (i.live_links as unknown[]).map(l => (typeof l === "string" ? l : "")) : [] })) })),
+          // Uploaded plans need rows to be useful; manual ones start empty on purpose
+          .filter(p => (p.source === "upload" && (p.media_plan_items || []).length > 0) || p.source === "manual")
+          .map(p => ({
+            ...p,
+            media_plan_items: (p.media_plan_items || [])
+              .map(i => ({ ...i, live_links: Array.isArray(i.live_links) ? (i.live_links as unknown[]).map(l => (typeof l === "string" ? l : "")) : [] }))
+              .sort((a, b) => (a.category || "").localeCompare(b.category || "")),
+          }))
+          .sort((a, b) => (b.month || b.created_at).localeCompare(a.month || a.created_at)),
       }))
       .filter(b => b.media_plans.length > 0);
     setBriefs(list);
-    setActiveId(prev => prev && list.some(b => b.id === prev) ? prev : list[0]?.id || "");
+    const all = list.flatMap(b => b.media_plans.map(p => ({ b, p })));
+    setActiveId(prev => {
+      if (selectBrief) {
+        const hit = all.find(x => x.b.id === selectBrief);
+        if (hit) return hit.p.id;
+      }
+      return prev && all.some(x => x.p.id === prev) ? prev : all[0]?.p.id || "";
+    });
     setLoading(false);
   }, []);
 
   useEffect(() => { load(); }, [load]);
 
-  const brief = briefs.find(b => b.id === activeId);
-  const plan = brief?.media_plans[0];
+  // Memoised so `plan` and `items` keep their identity between renders: the
+  // stats engine below memoises on them and re-reads when they change.
+  const entries = useMemo(
+    () => briefs.flatMap(b => b.media_plans.map(p => ({ brief: b, plan: p, month: planMonth(p) }))),
+    [briefs],
+  );
+  const months = useMemo(() => [...new Set(entries.map(e => e.month))].sort().reverse(), [entries]);
+  const shown = monthFilter ? entries.filter(e => e.month === monthFilter) : entries;
+  const active = useMemo(() => entries.find(e => e.plan.id === activeId), [entries, activeId]);
+  const brief = active?.brief;
+  const plan = active?.plan;
   const items = useMemo(() => plan?.media_plan_items || [], [plan]);
 
   function patchLocal(id: string, patch: Partial<Item>) {
@@ -345,6 +381,45 @@ export default function LiveMediaPlans({ userId, isAdmin, canVerify, embedded }:
   // Links worth paying to try again. A link that can never give stats isn't one of them.
   const flagged = planLinks.filter(l => (stats[l]?.error || stats[l]?.warning) && !stats[l]?.unusable);
 
+  async function setPlanMonth(m: string) {
+    if (!plan || !m || m === plan.month) return;
+    const before = plan.month;
+    setBriefs(prev => prev.map(b => ({ ...b, media_plans: b.media_plans.map(p => p.id === plan.id ? { ...p, month: m } : p) })));
+    const { error } = await supabase.from("media_plans").update({ month: m }).eq("id", plan.id);
+    if (error) {
+      setBriefs(prev => prev.map(b => ({ ...b, media_plans: b.media_plans.map(p => p.id === plan.id ? { ...p, month: before } : p) })));
+      setError(error.message);
+    }
+  }
+
+  async function addPage() {
+    if (!plan || !newPage.handle_name.trim()) return;
+    setAddingPage(true); setError("");
+    const link = newPage.page_link.trim() ? normaliseUrl(newPage.page_link) : null;
+    const platform = link
+      ? (/instagram/.test(link) ? "instagram" : /linkedin/.test(link) ? "linkedin" : /youtu/.test(link) ? "youtube" : /reddit/.test(link) ? "reddit" : null)
+      : null;
+    const followersRaw = newPage.followers.trim().toLowerCase().replace(/,/g, "");
+    const followers = followersRaw
+      ? Math.round(parseFloat(followersRaw) * (followersRaw.endsWith("m") ? 1e6 : followersRaw.endsWith("k") ? 1e3 : 1)) || null
+      : null;
+    const { data, error } = await supabase.from("media_plan_items").insert({
+      plan_id: plan.id,
+      handle_name: newPage.handle_name.trim(),
+      page_link: link,
+      platform,
+      followers,
+      quantity: Math.max(1, parseInt(newPage.quantity) || 1),
+      category: newPage.category.trim() || null,
+      live_links: [],
+    }).select("*").single();
+    setAddingPage(false);
+    if (error || !data) { setError(error?.message || "Couldn't add the page"); return; }
+    const row = { ...(data as Item), live_links: [] };
+    setBriefs(prev => prev.map(b => ({ ...b, media_plans: b.media_plans.map(p => p.id === plan.id ? { ...p, media_plan_items: [...p.media_plan_items, row] } : p) })));
+    setNewPage({ handle_name: "", page_link: "", followers: "", quantity: "1", category: newPage.category });
+  }
+
   const categories = useMemo(() => [...new Set(items.map(i => i.category || "Uncategorised"))], [items]);
 
   // Exports the whole plan, ignoring the filters, in the table's order so # matches what's on screen
@@ -442,23 +517,40 @@ export default function LiveMediaPlans({ userId, isAdmin, canVerify, embedded }:
           </div>
         </div>
 
-        {briefs.length > 0 && (
-          <div className={`flex gap-2 overflow-x-auto pb-1 ${embedded ? "" : "mt-4"}`}>
-            {briefs.map(b => {
-              const its = b.media_plans[0]?.media_plan_items || [];
+        <div className={`flex items-center gap-2 flex-wrap ${embedded ? "" : "mt-4"}`}>
+          <button onClick={() => setShowAdd(true)}
+            className="flex items-center gap-1.5 px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium rounded-lg shrink-0">
+            <Plus className="w-4 h-4" /> Add New
+          </button>
+          <div className="relative shrink-0">
+            <CalendarDays className="absolute left-2.5 top-2.5 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
+            <select value={monthFilter} onChange={e => {
+                const m = e.target.value;
+                setMonthFilter(m);
+                const first = entries.find(x => !m || x.month === m);
+                if (first && (m && active?.month !== m)) setActiveId(first.plan.id);
+              }}
+              className="pl-8 pr-3 py-2 border border-slate-200 rounded-lg text-sm bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500">
+              <option value="">All months</option>
+              {months.map(m => <option key={m} value={m}>{fmtMonth(m)}</option>)}
+            </select>
+          </div>
+          <div className="flex gap-2 overflow-x-auto pb-1 flex-1 min-w-0">
+            {shown.map(({ brief: b, plan: pl, month: m }) => {
+              const its = pl.media_plan_items || [];
               const done = its.filter(i => i.verified).length;
               return (
-                <button key={b.id} onClick={() => { setActiveId(b.id); setCategory(""); setStage("all"); setReadTick(t => t + 1); }}
-                  className={`shrink-0 text-left px-3 py-2 rounded-xl border transition-colors ${b.id === activeId ? "bg-emerald-50 border-emerald-300" : "bg-white border-slate-200 hover:border-slate-300"}`}>
+                <button key={pl.id} onClick={() => { setActiveId(pl.id); setCategory(""); setStage("all"); setReadTick(t => t + 1); }}
+                  className={`shrink-0 text-left px-3 py-2 rounded-xl border transition-colors ${pl.id === activeId ? "bg-emerald-50 border-emerald-300" : "bg-white border-slate-200 hover:border-slate-300"}`}>
                   <p className="text-sm font-semibold text-slate-900">{b.brand_name}</p>
                   <p className="text-[11px] text-slate-500">
-                    <span className="capitalize">{b.status}</span> · {done}/{its.length} verified
+                    {fmtMonth(m)} · {its.length ? `${done}/${its.length} verified` : "no pages yet"}
                   </p>
                 </button>
               );
             })}
           </div>
-        )}
+        </div>
       </div>
 
       <div className={embedded ? "p-4 sm:p-6" : "flex-1 overflow-y-auto p-4 sm:p-6"}>
@@ -469,7 +561,7 @@ export default function LiveMediaPlans({ userId, isAdmin, canVerify, embedded }:
             <Radar className="w-12 h-12 mx-auto text-slate-200 mb-3" />
             <p className="font-semibold text-slate-700">No live media plans yet</p>
             <p className="text-sm text-slate-400 mt-1">
-              Upload a media plan on a campaign brief in Distribution Hub. Once the brief is approved or live, its plan shows up here.
+              Use <span className="font-semibold">Add New</span> to start one from an approved deal or a new client — or upload a plan on a campaign brief in Distribution Hub.
             </p>
           </div>
         ) : (
@@ -490,6 +582,15 @@ export default function LiveMediaPlans({ userId, isAdmin, canVerify, embedded }:
                   <p className={`text-lg font-bold mt-0.5 ${t.cls}`}>{t.value}</p>
                 </div>
               ))}
+            </div>
+
+            <div className="flex items-center gap-3 flex-wrap">
+              <label className="flex items-center gap-2 text-xs text-slate-500">
+                <CalendarDays className="w-3.5 h-3.5" /> Month
+                <input type="month" value={planMonth(plan)} onChange={e => setPlanMonth(e.target.value)}
+                  className="px-2 py-1 border border-slate-200 rounded-md text-xs bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500" />
+              </label>
+              <span className="text-xs text-slate-400 capitalize">{brief?.status}</span>
             </div>
 
             {plan.summary && Object.keys(plan.summary).filter(k => !k.startsWith("_")).length > 0 && (
@@ -594,7 +695,9 @@ export default function LiveMediaPlans({ userId, isAdmin, canVerify, embedded }:
                     </tr>
                   </thead>
                   {grouped.length === 0 ? (
-                    <tbody><tr><td colSpan={14} className="text-center py-12 text-sm text-slate-400">Nothing matches these filters.</td></tr></tbody>
+                    <tbody><tr><td colSpan={14} className="text-center py-12 text-sm text-slate-400">
+                      {items.length === 0 ? "No pages in this plan yet — add them below." : "Nothing matches these filters."}
+                    </td></tr></tbody>
                   ) : grouped.map(g => (
                     <tbody key={g.category} className="divide-y divide-slate-50">
                       <tr className="bg-slate-50">
@@ -714,6 +817,24 @@ export default function LiveMediaPlans({ userId, isAdmin, canVerify, embedded }:
                   ))}
                 </table>
               </div>
+              <div className="flex flex-wrap items-end gap-2 px-4 py-3 border-t border-slate-100 bg-slate-50/60">
+                <p className="w-full text-[11px] font-semibold text-slate-500 uppercase tracking-wide">Add a page</p>
+                <input value={newPage.handle_name} onChange={e => setNewPage(n => ({ ...n, handle_name: e.target.value }))}
+                  placeholder="Page / creator name *" className="flex-1 min-w-[160px] px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-emerald-400" />
+                <input value={newPage.page_link} onChange={e => setNewPage(n => ({ ...n, page_link: e.target.value }))}
+                  placeholder="Profile link" className="flex-1 min-w-[180px] px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-emerald-400" />
+                <input value={newPage.category} onChange={e => setNewPage(n => ({ ...n, category: e.target.value }))}
+                  placeholder="Category" list="live-categories" className="w-32 px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-emerald-400" />
+                <datalist id="live-categories">{categories.map(c => <option key={c} value={c} />)}</datalist>
+                <input value={newPage.followers} onChange={e => setNewPage(n => ({ ...n, followers: e.target.value }))}
+                  placeholder="Followers (e.g. 13.7K)" className="w-32 px-2.5 py-1.5 text-xs border border-slate-200 rounded-md focus:outline-none focus:ring-2 focus:ring-emerald-400" />
+                <input value={newPage.quantity} onChange={e => setNewPage(n => ({ ...n, quantity: e.target.value.replace(/[^0-9]/g, "") }))}
+                  title="Number of deliverables" className="w-14 px-2.5 py-1.5 text-xs border border-slate-200 rounded-md text-center focus:outline-none focus:ring-2 focus:ring-emerald-400" />
+                <button onClick={addPage} disabled={!newPage.handle_name.trim() || addingPage}
+                  className="flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-emerald-600 text-white rounded-md hover:bg-emerald-700 disabled:opacity-50">
+                  {addingPage ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plus className="w-3 h-3" />} Add
+                </button>
+              </div>
               <p className="px-4 py-2.5 text-[11px] text-slate-400 border-t border-slate-100">
                 Every deliverable needs its own live link before a page can be verified. Verified links lock; paid rows stay verified.
                 {!canVerify && " You can add links — verification is done by someone with Verify access."}
@@ -723,6 +844,11 @@ export default function LiveMediaPlans({ userId, isAdmin, canVerify, embedded }:
           </div>
         )}
       </div>
+
+      {showAdd && (
+        <AddLivePlan userId={userId} onClose={() => setShowAdd(false)}
+          onCreated={briefId => { setShowAdd(false); setMonthFilter(""); load(briefId); }} />
+      )}
     </div>
   );
 }

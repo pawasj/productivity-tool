@@ -15,9 +15,15 @@ interface Props {
   /** Saves the brief if it is not saved yet and returns its id */
   ensureBrief: () => Promise<string | null>;
   onSaved?: (count: number) => void;
+  /** Extra fields for the plan row, e.g. its month and client */
+  planMeta?: () => { month?: string | null; client_id?: string | null; total_budget?: number | null };
+  /** Override the trigger button */
+  label?: string;
+  /** Lets the caller block the upload until its own form is valid */
+  disabled?: boolean;
 }
 
-export default function MediaPlanUpload({ ensureBrief, onSaved }: Props) {
+export default function MediaPlanUpload({ ensureBrief, onSaved, planMeta, label, disabled }: Props) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
   const [fileName, setFileName] = useState("");
@@ -83,9 +89,14 @@ export default function MediaPlanUpload({ ensureBrief, onSaved }: Props) {
 
     // Replacing an uploaded plan would wipe live links and payout status, so
     // refuse once any of that work exists.
-    const { data: prior } = await supabase.from("media_plans")
+    // A retainer brief has one plan per month, so only ever replace the plan
+    // for the same month — never a different month's work.
+    const targetMonth = planMeta?.().month || null;
+    let priorQuery = supabase.from("media_plans")
       .select("id, media_plan_items(id, live_links, verified, paid)")
-      .eq("brief_id", briefId).eq("source", "upload");
+      .eq("brief_id", briefId).in("source", ["upload", "manual"]);
+    priorQuery = targetMonth ? priorQuery.eq("month", targetMonth) : priorQuery.is("month", null);
+    const { data: prior } = await priorQuery;
     const priorItems = (prior || []).flatMap(p =>
       (p.media_plan_items || []) as { live_links?: string[]; verified?: boolean; paid?: boolean }[]);
     if (priorItems.some(i => i.verified || i.paid)) {
@@ -102,10 +113,14 @@ export default function MediaPlanUpload({ ensureBrief, onSaved }: Props) {
       await supabase.from("media_plans").delete().in("id", (prior || []).map(p => p.id));
     }
 
+    const meta = planMeta?.() || {};
     const { data: plan, error: planErr } = await supabase.from("media_plans").insert({
       brief_id: briefId,
-      total_budget: totalCost || null,
+      // A cost-less indicative plan falls back to the deal value it was created with
+      total_budget: totalCost || meta.total_budget || null,
       allocated_budget: totalCost || null,
+      month: meta.month || null,
+      client_id: meta.client_id || null,
       source: "upload",
       source_file_name: fileName,
       summary: {
@@ -157,9 +172,9 @@ export default function MediaPlanUpload({ ensureBrief, onSaved }: Props) {
     <>
       <input ref={fileRef} type="file" accept=".xlsx,.xls,.csv" className="hidden"
         onChange={e => { const f = e.target.files?.[0]; if (f) onFile(f); }} />
-      <button type="button" onClick={() => fileRef.current?.click()}
-        className="flex items-center gap-2 px-5 py-2.5 bg-emerald-600 text-white rounded-xl font-medium text-sm hover:bg-emerald-700 transition-colors">
-        <Upload className="w-4 h-4" /> Upload Media Plan
+      <button type="button" onClick={() => fileRef.current?.click()} disabled={disabled}
+        className="flex items-center gap-2 px-5 py-2.5 bg-emerald-600 text-white rounded-xl font-medium text-sm hover:bg-emerald-700 transition-colors disabled:opacity-50">
+        <Upload className="w-4 h-4" /> {label || "Upload Media Plan"}
       </button>
       {error && !open && <p className="w-full text-xs text-rose-600">{error}</p>}
 
