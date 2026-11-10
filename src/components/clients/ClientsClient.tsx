@@ -30,6 +30,8 @@ interface Offering {
 interface ExtClient extends Client {
   /** Paid out to creators / pages for placements — a direct cost of delivery */
   distribution_payout?: number;
+  /** true once someone types a payout in; false = follow paid media-plan rows */
+  distribution_payout_manual?: boolean;
   poc_name?: string;
   poc_role?: string;
   poc_phone?: string;
@@ -53,7 +55,7 @@ const EMPTY: Omit<ExtClient, "id" | "created_at" | "updated_at" | "vertical"> = 
   contact_phone: "", contact_email: "", engagement_type: "one_time",
   amount: 0, monthly_value: 0, deliverables: "", vertical_id: "",
   status: "active", notes: "",
-  start_month: "", end_month: "", distribution_payout: 0,
+  start_month: "", end_month: "", distribution_payout: 0, distribution_payout_manual: false,
   poc_name: "", poc_role: "", poc_phone: "", poc_email: "",
   team_member_ids: [], offerings: [],
 };
@@ -148,6 +150,8 @@ function billableMonths(c: ExtClient, upTo: string): string[] {
   return out;
 }
 
+interface PlanPayout { briefId: string; clientId?: string; brand: string; month: string; paid: number }
+
 interface LedgerEntry { received: boolean; amount_received?: number; received_at?: string }
 type PayStatus = "paid" | "partial" | "due";
 
@@ -167,6 +171,9 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
   // otherwise amount_received is what has come in so far (partial payment).
   const [ledger, setLedger] = useState<Record<string, LedgerEntry>>({});
   const [paymentEdit, setPaymentEdit] = useState<{ client: ExtClient; month: string } | null>(null);
+  // Paid creator/page payouts from Live Media Plans, one entry per plan
+  const [planPayouts, setPlanPayouts] = useState<PlanPayout[]>([]);
+  const [briefByLead, setBriefByLead] = useState<Map<string, string>>(new Map());
   const [showDues, setShowDues] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<ExtClient | null>(null);
@@ -236,6 +243,50 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
         setLedger(map);
       });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    (async () => {
+      const [plansRes, leadsRes] = await Promise.all([
+        supabase.from("media_plans")
+          .select("id, brief_id, client_id, month, created_at, client_briefs(brand_name), media_plan_items(total_cost, paid)"),
+        supabase.from("leads").select("id, brief_id").not("brief_id", "is", null),
+      ]);
+      const leadBrief = new Map((leadsRes.data || []).map(l => [l.id, l.brief_id as string]));
+      setBriefByLead(leadBrief);
+      setPlanPayouts((plansRes.data || []).map(p => {
+        const brief = (Array.isArray(p.client_briefs) ? p.client_briefs[0] : p.client_briefs) as { brand_name?: string } | null;
+        const paid = ((p.media_plan_items || []) as { total_cost?: number; paid?: boolean }[])
+          .filter(i => i.paid).reduce((a, i) => a + Number(i.total_cost || 0), 0);
+        return {
+          briefId: p.brief_id,
+          clientId: p.client_id || undefined,
+          brand: (brief?.brand_name || "").trim().toLowerCase(),
+          // Plans uploaded before months existed fall back to when they were made
+          month: p.month || String(p.created_at).slice(0, 7),
+          paid,
+        };
+      }).filter(p => p.paid > 0));
+    })();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /**
+   * Paid payouts belonging to a client. Matched on the plan's client, then the
+   * client's pipeline lead, then brand name — briefs reach Client Details by
+   * name, so that is often the only link there is.
+   */
+  function autoPayout(c: ExtClient, forMonth: string): number {
+    const name = c.name.trim().toLowerCase();
+    const viaLead = c.lead_id ? briefByLead.get(c.lead_id) : undefined;
+    const mine = planPayouts.filter(p =>
+      p.clientId === c.id || (viaLead && p.briefId === viaLead) || (!p.clientId && p.brand === name));
+    // A retainer's payout is per month; a one-time deal carries all of it
+    return (c.engagement_type === "retainer" ? mine.filter(p => p.month === forMonth) : mine)
+      .reduce((a, p) => a + p.paid, 0);
+  }
+  /** What profitability uses: the typed figure if pinned, else the auto one */
+  function payoutFor(c: ExtClient, forMonth: string = month): number {
+    return c.distribution_payout_manual ? (c.distribution_payout || 0) : autoPayout(c, forMonth);
+  }
 
   /** What has actually come in for a client-month, never more than the bill */
   function receivedFor(c: ExtClient, m: string): number {
@@ -311,7 +362,9 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
       status: c.status || "active", notes: c.notes || "",
       start_month: c.start_month || (c.created_at || "").slice(0, 7),
       end_month: c.end_month || "",
-      distribution_payout: c.distribution_payout || 0,
+      // Show what is actually in use, so editing starts from the right number
+      distribution_payout: payoutFor(c),
+      distribution_payout_manual: !!c.distribution_payout_manual,
       poc_name: c.poc_name || "", poc_role: c.poc_role || "",
       poc_phone: c.poc_phone || "", poc_email: c.poc_email || "",
       team_member_ids: c.team_member_ids || [],
@@ -413,6 +466,7 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
         amount: Number(form.amount) || 0,
         monthly_value: Number(form.monthly_value) || 0,
         distribution_payout: Number(form.distribution_payout) || 0,
+        distribution_payout_manual: !!form.distribution_payout_manual,
       } : {}),
       deliverables: form.deliverables, vertical_id: form.vertical_id || null,
       status: form.status, notes: form.notes,
@@ -502,7 +556,7 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
     }
 
     // Money paid straight out to creators / pages for placements
-    const distribution = c.distribution_payout || 0;
+    const distribution = payoutFor(c);
     if (distribution > 0) {
       totalCost += distribution;
       breakdown.push({ service: "Distribution Payout", cost: distribution, note: "Creators / pages for placements" });
@@ -911,14 +965,16 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
                         </p>
                       </div>
                     )}
-                    {isAdmin && (sc.distribution_payout || 0) > 0 && (
+                    {isAdmin && payoutFor(sc) > 0 && (
                       <div>
-                        <p className="text-xs text-slate-400">Distribution Payout</p>
+                        <p className="text-xs text-slate-400">Distribution Payouts</p>
                         <p className="font-semibold text-rose-600 mt-0.5">
-                          −{fmt(sc.distribution_payout || 0)}
-                          {sc.engagement_type === "retainer" && "/mo"}
+                          −{fmt(payoutFor(sc))}
+                          {sc.engagement_type === "retainer" && <span className="text-xs font-normal text-slate-400"> · {monthLabel(month)}</span>}
                         </p>
-                        <p className="text-[11px] text-slate-400">creators / pages</p>
+                        <p className="text-[11px] text-slate-400">
+                          {sc.distribution_payout_manual ? "set manually" : "auto · paid in Live Media Plans"}
+                        </p>
                       </div>
                     )}
                     <div>
@@ -1159,12 +1215,26 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">Distribution Payout (₹)</label>
                       <input type="number" onWheel={e => e.currentTarget.blur()} value={form.distribution_payout || ""}
-                        onChange={e => sf("distribution_payout", e.target.value)}
+                        // Typing a figure pins it; auto-updates stop until reset
+                        onChange={e => { sf("distribution_payout", e.target.value); sf("distribution_payout_manual", true); }}
                         placeholder="0"
                         className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-violet-500" />
-                      <p className="text-[11px] text-slate-400 mt-1">
-                        Paid to creators / pages for placements{form.engagement_type === "retainer" ? ", per month" : ""} — deducted from profit
-                      </p>
+                      {(() => {
+                        const auto = editing ? autoPayout({ ...editing, engagement_type: form.engagement_type }, month) : 0;
+                        return form.distribution_payout_manual ? (
+                          <p className="text-[11px] text-amber-600 mt-1">
+                            Set manually.{" "}
+                            <button type="button" className="underline hover:text-amber-700"
+                              onClick={() => { sf("distribution_payout_manual", false); sf("distribution_payout", auto); }}>
+                              Use paid media plans instead{auto ? ` (${fmt(auto)})` : ""}
+                            </button>
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-emerald-600 mt-1">
+                            Auto — total of pages marked Paid in Live Media Plans{form.engagement_type === "retainer" ? ` for ${monthLabel(month)}` : ""}. Type a figure to override.
+                          </p>
+                        );
+                      })()}
                     </div>
                   )}
                   <div>
