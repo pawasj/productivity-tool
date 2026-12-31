@@ -572,3 +572,22 @@ end $$;
 drop trigger if exists profiles_guard on profiles;
 create trigger profiles_guard before insert or update or delete on profiles
   for each row execute function guard_profile_changes();
+
+-- ─── 19. Partial payments, plan months, auto distribution payouts ───────────
+-- Partial payments: amount received so far for that client-month. A row with
+-- received = true is fully paid whatever this holds, so months marked paid
+-- before this column existed stay paid.
+alter table client_payments add column if not exists amount_received numeric;
+
+-- The month a live media plan runs in, and which client it belongs to
+alter table media_plans add column if not exists month text;
+alter table media_plans add column if not exists client_id uuid references clients(id) on delete set null;
+create index if not exists media_plans_month_idx on media_plans(month);
+
+-- Distribution payout follows paid media-plan rows automatically unless
+-- someone types a figure into Client Details, which pins it.
+alter table clients add column if not exists distribution_payout_manual boolean not null default false;
+
+-- Payouts already typed in by hand stay pinned rather than being replaced
+update clients set distribution_payout_manual = true
+  where coalesce(distribution_payout, 0) > 0 and not distribution_payout_manual;

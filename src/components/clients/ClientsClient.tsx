@@ -30,6 +30,8 @@ interface Offering {
 interface ExtClient extends Client {
   /** Paid out to creators / pages for placements — a direct cost of delivery */
   distribution_payout?: number;
+  /** true once someone types a payout in; false = follow paid media-plan rows */
+  distribution_payout_manual?: boolean;
   poc_name?: string;
   poc_role?: string;
   poc_phone?: string;
@@ -53,7 +55,7 @@ const EMPTY: Omit<ExtClient, "id" | "created_at" | "updated_at" | "vertical"> = 
   contact_phone: "", contact_email: "", engagement_type: "one_time",
   amount: 0, monthly_value: 0, deliverables: "", vertical_id: "",
   status: "active", notes: "",
-  start_month: "", end_month: "", distribution_payout: 0,
+  start_month: "", end_month: "", distribution_payout: 0, distribution_payout_manual: false,
   poc_name: "", poc_role: "", poc_phone: "", poc_email: "",
   team_member_ids: [], offerings: [],
 };
@@ -148,6 +150,11 @@ function billableMonths(c: ExtClient, upTo: string): string[] {
   return out;
 }
 
+interface PlanPayout { briefId: string; clientId?: string; brand: string; month: string; paid: number }
+
+interface LedgerEntry { received: boolean; amount_received?: number; received_at?: string }
+type PayStatus = "paid" | "partial" | "due";
+
 const billAmount = (c: ExtClient) =>
   (c.engagement_type === "retainer" ? c.monthly_value : c.amount) || 0;
 
@@ -160,9 +167,13 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
   // Client-level P&L is admin-only, even for members who can see Client Details
   const [tab, setTab] = useState<"clients" | "profitability">("clients");
   // Payment received, per client, for the selected month
-  const [payments, setPayments] = useState<Record<string, { received: boolean; received_at?: string }>>({});
-  // "clientId|YYYY-MM" for every month marked received — drives the outstanding total
-  const [paidKeys, setPaidKeys] = useState<Set<string>>(new Set());
+  // One ledger entry per "clientId|YYYY-MM". received=true means paid in full;
+  // otherwise amount_received is what has come in so far (partial payment).
+  const [ledger, setLedger] = useState<Record<string, LedgerEntry>>({});
+  const [paymentEdit, setPaymentEdit] = useState<{ client: ExtClient; month: string } | null>(null);
+  // Paid creator/page payouts from Live Media Plans, one entry per plan
+  const [planPayouts, setPlanPayouts] = useState<PlanPayout[]>([]);
+  const [briefByLead, setBriefByLead] = useState<Map<string, string>>(new Map());
   const [showDues, setShowDues] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const [editing, setEditing] = useState<ExtClient | null>(null);
@@ -219,45 +230,119 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
   useEffect(() => { load(); }, [load]);
 
   useEffect(() => {
-    let cancelled = false;
-    supabase.from("client_payments").select("client_id, received, received_at").eq("month", month)
+    supabase.from("client_payments").select("client_id, month, received, received_at, amount_received")
       .then(({ data }) => {
-        if (cancelled) return;
-        const map: Record<string, { received: boolean; received_at?: string }> = {};
-        for (const r of data || []) map[r.client_id] = { received: r.received, received_at: r.received_at };
-        setPayments(map);
+        const map: Record<string, LedgerEntry> = {};
+        for (const r of data || []) {
+          map[`${r.client_id}|${r.month}`] = {
+            received: r.received,
+            amount_received: r.amount_received ?? undefined,
+            received_at: r.received_at ?? undefined,
+          };
+        }
+        setLedger(map);
       });
-    return () => { cancelled = true; };
-  }, [month]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    supabase.from("client_payments").select("client_id, month").eq("received", true)
-      .then(({ data }) => setPaidKeys(new Set((data || []).map(r => `${r.client_id}|${r.month}`))));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Defaults to the month being viewed; the dues breakdown passes past months
-  async function togglePayment(c: ExtClient, forMonth: string = month) {
+  useEffect(() => {
+    (async () => {
+      const [plansRes, leadsRes] = await Promise.all([
+        supabase.from("media_plans")
+          .select("id, brief_id, client_id, month, created_at, client_briefs(brand_name), media_plan_items(total_cost, paid)"),
+        supabase.from("leads").select("id, brief_id").not("brief_id", "is", null),
+      ]);
+      const leadBrief = new Map((leadsRes.data || []).map(l => [l.id, l.brief_id as string]));
+      setBriefByLead(leadBrief);
+      setPlanPayouts((plansRes.data || []).map(p => {
+        const brief = (Array.isArray(p.client_briefs) ? p.client_briefs[0] : p.client_briefs) as { brand_name?: string } | null;
+        const paid = ((p.media_plan_items || []) as { total_cost?: number; paid?: boolean }[])
+          .filter(i => i.paid).reduce((a, i) => a + Number(i.total_cost || 0), 0);
+        return {
+          briefId: p.brief_id,
+          clientId: p.client_id || undefined,
+          brand: (brief?.brand_name || "").trim().toLowerCase(),
+          // Plans uploaded before months existed fall back to when they were made
+          month: p.month || String(p.created_at).slice(0, 7),
+          paid,
+        };
+      }).filter(p => p.paid > 0));
+    })();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /**
+   * Paid payouts belonging to a client. Matched on the plan's client, then the
+   * client's pipeline lead, then brand name — briefs reach Client Details by
+   * name, so that is often the only link there is.
+   */
+  function autoPayout(c: ExtClient, forMonth: string): number {
+    const name = c.name.trim().toLowerCase();
+    const viaLead = c.lead_id ? briefByLead.get(c.lead_id) : undefined;
+    const mine = planPayouts.filter(p =>
+      p.clientId === c.id || (viaLead && p.briefId === viaLead) || (!p.clientId && p.brand === name));
+    // A retainer's payout is per month; a one-time deal carries all of it
+    return (c.engagement_type === "retainer" ? mine.filter(p => p.month === forMonth) : mine)
+      .reduce((a, p) => a + p.paid, 0);
+  }
+  /** What profitability uses: the typed figure if pinned, else the auto one */
+  function payoutFor(c: ExtClient, forMonth: string = month): number {
+    return c.distribution_payout_manual ? (c.distribution_payout || 0) : autoPayout(c, forMonth);
+  }
+
+  /** What has actually come in for a client-month, never more than the bill */
+  function receivedFor(c: ExtClient, m: string): number {
+    const e = ledger[`${c.id}|${m}`];
+    const bill = billAmount(c);
+    if (!e) return 0;
+    if (e.received) return bill;
+    return Math.min(Math.max(e.amount_received || 0, 0), bill);
+  }
+  function statusFor(c: ExtClient, m: string): PayStatus {
+    const e = ledger[`${c.id}|${m}`];
+    if (e?.received) return "paid";
+    return receivedFor(c, m) > 0 ? "partial" : "due";
+  }
+
+  /**
+   * full  — mark the month paid in full
+   * amount — record the total received so far; reaching the bill marks it paid
+   * clear — back to nothing received
+   */
+  async function recordPayment(c: ExtClient, forMonth: string, action: { full: true } | { amount: number } | { clear: true }) {
     const key = `${c.id}|${forMonth}`;
-    const was = paidKeys.has(key);
-    const next = !was;
-    const stamp = next ? new Date().toISOString() : undefined;
-    const apply = (received: boolean, at?: string) => {
-      setPaidKeys(prev => { const n = new Set(prev); if (received) n.add(key); else n.delete(key); return n; });
-      if (forMonth === month) setPayments(p => ({ ...p, [c.id]: { received, received_at: at } }));
-    };
-    apply(next, stamp);
+    const before = ledger[key];
+    const bill = billAmount(c);
+    let next: LedgerEntry;
+    if ("full" in action) next = { received: true, amount_received: bill || undefined, received_at: new Date().toISOString() };
+    else if ("clear" in action) next = { received: false, amount_received: undefined, received_at: undefined };
+    else {
+      const amt = Math.max(0, action.amount);
+      const full = bill > 0 && amt >= bill;
+      next = { received: full, amount_received: amt || undefined, received_at: amt > 0 ? new Date().toISOString() : undefined };
+    }
+    setLedger(l => ({ ...l, [key]: next }));
     const { error } = await supabase.from("client_payments").upsert({
       client_id: c.id,
       month: forMonth,
-      received: next,
-      received_at: stamp || null,
+      received: next.received,
+      amount_received: next.amount_received ?? null,
+      received_at: next.received_at ?? null,
       marked_by: userId,
       updated_at: new Date().toISOString(),
     }, { onConflict: "client_id,month" });
     if (error) {
-      apply(was);
-      alert(`Couldn't update payment status: ${error.message}`);
+      setLedger(l => {
+        const n = { ...l };
+        if (before) n[key] = before; else delete n[key];
+        return n;
+      });
+      alert(`Couldn't save payment: ${error.message}`);
     }
+  }
+
+  // Admins record amounts; others can only mark a month fully paid or not
+  function onPaymentClick(c: ExtClient, m: string) {
+    if (isAdmin) { setPaymentEdit({ client: c, month: m }); return; }
+    recordPayment(c, m, statusFor(c, m) === "paid" ? { clear: true } : { full: true });
   }
 
   function sf(k: string, v: unknown) { setForm(f => ({ ...f, [k]: v })); }
@@ -277,7 +362,9 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
       status: c.status || "active", notes: c.notes || "",
       start_month: c.start_month || (c.created_at || "").slice(0, 7),
       end_month: c.end_month || "",
-      distribution_payout: c.distribution_payout || 0,
+      // Show what is actually in use, so editing starts from the right number
+      distribution_payout: payoutFor(c),
+      distribution_payout_manual: !!c.distribution_payout_manual,
       poc_name: c.poc_name || "", poc_role: c.poc_role || "",
       poc_phone: c.poc_phone || "", poc_email: c.poc_email || "",
       team_member_ids: c.team_member_ids || [],
@@ -379,6 +466,7 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
         amount: Number(form.amount) || 0,
         monthly_value: Number(form.monthly_value) || 0,
         distribution_payout: Number(form.distribution_payout) || 0,
+        distribution_payout_manual: !!form.distribution_payout_manual,
       } : {}),
       deliverables: form.deliverables, vertical_id: form.vertical_id || null,
       status: form.status, notes: form.notes,
@@ -468,7 +556,7 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
     }
 
     // Money paid straight out to creators / pages for placements
-    const distribution = c.distribution_payout || 0;
+    const distribution = payoutFor(c);
     if (distribution > 0) {
       totalCost += distribution;
       breakdown.push({ service: "Distribution Payout", cost: distribution, note: "Creators / pages for placements" });
@@ -509,8 +597,7 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
   // Outstanding as of the month being viewed: every billed month not yet received
   const dues = clients.flatMap(c =>
     billableMonths(c, month)
-      .filter(m => !paidKeys.has(`${c.id}|${m}`))
-      .map(m => ({ client: c, month: m, amount: billAmount(c) })))
+      .map(m => ({ client: c, month: m, amount: billAmount(c) - receivedFor(c, m), partial: statusFor(c, m) === "partial" })))
     .filter(d => d.amount > 0);
   const totalDue = dues.reduce((a, d) => a + d.amount, 0);
   const dueThisMonth = dues.filter(d => d.month === month).reduce((a, d) => a + d.amount, 0);
@@ -523,10 +610,9 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
   const carriedMonthsFor = (c: ExtClient) =>
     dues.filter(d => d.client.id === c.id && d.month < month).length;
 
-  const receivedClients = monthClients.filter(c => payments[c.id]?.received);
-  const receivedCount = receivedClients.length;
-  const receivedAmount = receivedClients.reduce((a, c) =>
-    a + (c.engagement_type === "retainer" ? (c.monthly_value || 0) : (c.amount || 0)), 0);
+  const receivedCount = monthClients.filter(c => statusFor(c, month) === "paid").length;
+  // Partial payments count toward money received
+  const receivedAmount = monthClients.reduce((a, c) => a + receivedFor(c, month), 0);
 
   const interns = vendors.filter(v => v.type === "intern");
   const vendorList = vendors.filter(v => v.type === "vendor");
@@ -635,12 +721,16 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
                     <p className="text-sm font-semibold text-slate-900 truncate">{d.client.name}</p>
                     <div className="flex flex-wrap gap-1 mt-1">
                       {d.months.map(m => (
-                        <button key={m} type="button" onClick={() => togglePayment(d.client, m)}
-                          title={`Mark ${monthLabel(m)} received`}
-                          className={`text-[11px] px-2 py-0.5 rounded-full border font-medium transition-colors ${m < month
-                            ? "bg-rose-100 text-rose-700 border-rose-200 hover:bg-emerald-100 hover:text-emerald-700 hover:border-emerald-200"
-                            : "bg-amber-50 text-amber-700 border-amber-200 hover:bg-emerald-100 hover:text-emerald-700 hover:border-emerald-200"}`}>
+                        <button key={m} type="button" onClick={() => onPaymentClick(d.client, m)}
+                          title={isAdmin ? `Record a payment for ${monthLabel(m)}` : `Mark ${monthLabel(m)} received`}
+                          className={`text-[11px] px-2 py-0.5 rounded-full border font-medium transition-colors ${statusFor(d.client, m) === "partial"
+                            ? "bg-sky-50 text-sky-700 border-sky-200 hover:bg-emerald-100 hover:text-emerald-700 hover:border-emerald-200"
+                            : m < month
+                              ? "bg-rose-100 text-rose-700 border-rose-200 hover:bg-emerald-100 hover:text-emerald-700 hover:border-emerald-200"
+                              : "bg-amber-50 text-amber-700 border-amber-200 hover:bg-emerald-100 hover:text-emerald-700 hover:border-emerald-200"}`}>
                           {monthLabel(m)}
+                          {isAdmin && <span className="opacity-75"> · {fmt(billAmount(d.client) - receivedFor(d.client, m))}</span>}
+                          {statusFor(d.client, m) === "partial" && <span className="opacity-75"> left</span>}
                         </button>
                       ))}
                     </div>
@@ -758,8 +848,9 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
                           {c.engagement_type === "retainer" ? `${fmt(c.monthly_value || 0)}/mo` : fmt(c.amount || 0)}
                         </p>
                       )}
-                      <PaymentToggle received={!!payments[c.id]?.received}
-                        onToggle={e => { e.stopPropagation(); togglePayment(c); }} />
+                      <PaymentChip status={statusFor(c, month)} received={receivedFor(c, month)} bill={billAmount(c)}
+                        showAmounts={isAdmin}
+                        onClick={e => { e.stopPropagation(); onPaymentClick(c, month); }} />
                       {carriedMonthsFor(c) > 0 && (
                         <span className="text-[10px] font-semibold text-rose-600">
                           +{carriedMonthsFor(c)} earlier month{carriedMonthsFor(c) === 1 ? "" : "s"} due
@@ -874,25 +965,27 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
                         </p>
                       </div>
                     )}
-                    {isAdmin && (sc.distribution_payout || 0) > 0 && (
+                    {isAdmin && payoutFor(sc) > 0 && (
                       <div>
-                        <p className="text-xs text-slate-400">Distribution Payout</p>
+                        <p className="text-xs text-slate-400">Distribution Payouts</p>
                         <p className="font-semibold text-rose-600 mt-0.5">
-                          −{fmt(sc.distribution_payout || 0)}
-                          {sc.engagement_type === "retainer" && "/mo"}
+                          −{fmt(payoutFor(sc))}
+                          {sc.engagement_type === "retainer" && <span className="text-xs font-normal text-slate-400"> · {monthLabel(month)}</span>}
                         </p>
-                        <p className="text-[11px] text-slate-400">creators / pages</p>
+                        <p className="text-[11px] text-slate-400">
+                          {sc.distribution_payout_manual ? "set manually" : "auto · paid in Live Media Plans"}
+                        </p>
                       </div>
                     )}
                     <div>
                       <p className="text-xs text-slate-400">Payment · {monthLabel(month)}</p>
                       <div className="mt-1">
-                        <PaymentToggle size="md" received={!!payments[sc.id]?.received}
-                          onToggle={() => togglePayment(sc)} />
+                        <PaymentChip size="md" status={statusFor(sc, month)} received={receivedFor(sc, month)} bill={billAmount(sc)}
+                          showAmounts={isAdmin} onClick={() => onPaymentClick(sc, month)} />
                       </div>
-                      {payments[sc.id]?.received && payments[sc.id]?.received_at && (
+                      {ledger[`${sc.id}|${month}`]?.received_at && (
                         <p className="text-[11px] text-slate-400 mt-1">
-                          marked {new Date(payments[sc.id]!.received_at!).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}
+                          last payment {new Date(ledger[`${sc.id}|${month}`]!.received_at!).toLocaleDateString("en-IN", { day: "numeric", month: "short" })}
                         </p>
                       )}
                     </div>
@@ -1028,6 +1121,17 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
       </div>
       )}
 
+      {paymentEdit && (
+        <PaymentEditor
+          clientName={paymentEdit.client.name}
+          monthName={monthLabel(paymentEdit.month)}
+          bill={billAmount(paymentEdit.client)}
+          received={receivedFor(paymentEdit.client, paymentEdit.month)}
+          onClose={() => setPaymentEdit(null)}
+          onSave={action => { recordPayment(paymentEdit.client, paymentEdit.month, action); setPaymentEdit(null); }}
+        />
+      )}
+
       {/* Form Modal */}
       {showForm && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
@@ -1111,12 +1215,26 @@ export default function ClientsClient({ verticals, members, vendors, userId, isA
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">Distribution Payout (₹)</label>
                       <input type="number" onWheel={e => e.currentTarget.blur()} value={form.distribution_payout || ""}
-                        onChange={e => sf("distribution_payout", e.target.value)}
+                        // Typing a figure pins it; auto-updates stop until reset
+                        onChange={e => { sf("distribution_payout", e.target.value); sf("distribution_payout_manual", true); }}
                         placeholder="0"
                         className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-violet-500" />
-                      <p className="text-[11px] text-slate-400 mt-1">
-                        Paid to creators / pages for placements{form.engagement_type === "retainer" ? ", per month" : ""} — deducted from profit
-                      </p>
+                      {(() => {
+                        const auto = editing ? autoPayout({ ...editing, engagement_type: form.engagement_type }, month) : 0;
+                        return form.distribution_payout_manual ? (
+                          <p className="text-[11px] text-amber-600 mt-1">
+                            Set manually.{" "}
+                            <button type="button" className="underline hover:text-amber-700"
+                              onClick={() => { sf("distribution_payout_manual", false); sf("distribution_payout", auto); }}>
+                              Use paid media plans instead{auto ? ` (${fmt(auto)})` : ""}
+                            </button>
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-emerald-600 mt-1">
+                            Auto — total of pages marked Paid in Live Media Plans{form.engagement_type === "retainer" ? ` for ${monthLabel(month)}` : ""}. Type a figure to override.
+                          </p>
+                        );
+                      })()}
                     </div>
                   )}
                   <div>
@@ -1633,25 +1751,108 @@ function EmployeeTable({ rows, members, memberSalaries, effortShares }: {
   );
 }
 
-function PaymentToggle({ received, onToggle, size = "sm" }: {
-  received: boolean;
-  onToggle: (e: React.MouseEvent) => void;
+function PaymentChip({ status, received, bill, showAmounts, onClick, size = "sm" }: {
+  status: PayStatus;
+  received: number;
+  bill: number;
+  showAmounts: boolean;
+  onClick: (e: React.MouseEvent) => void;
   size?: "sm" | "md";
 }) {
+  const styles: Record<PayStatus, string> = {
+    paid: "bg-emerald-100 text-emerald-700 border-emerald-200 hover:bg-emerald-200",
+    partial: "bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100",
+    due: "bg-white text-slate-500 border-slate-200 hover:border-amber-300 hover:text-amber-700",
+  };
+  const label = status === "paid" ? "Paid"
+    : status === "partial" ? (showAmounts ? `Partial · ${fmt(received)} of ${fmt(bill)}` : "Partly paid")
+    : "Payment due";
   return (
-    <button type="button" onClick={onToggle} aria-pressed={received}
-      title={received ? "Payment received — click to unmark" : "Mark payment received for this month"}
-      className={`inline-flex items-center gap-1 rounded-full font-medium border transition-colors ${size === "md" ? "px-3 py-1.5 text-xs" : "px-2 py-0.5 text-[11px]"} ${received
-        ? "bg-emerald-100 text-emerald-700 border-emerald-200 hover:bg-emerald-200"
-        : "bg-white text-slate-500 border-slate-200 hover:border-amber-300 hover:text-amber-700"}`}>
-      <span className={`inline-flex items-center justify-center rounded ${size === "md" ? "w-3.5 h-3.5" : "w-3 h-3"} border ${received ? "bg-emerald-600 border-emerald-600" : "border-slate-300 bg-white"}`}>
-        {received && (
+    <button type="button" onClick={onClick}
+      title={showAmounts ? "Record a payment" : status === "paid" ? "Click to unmark" : "Mark payment received"}
+      className={`inline-flex items-center gap-1 rounded-full font-medium border transition-colors ${size === "md" ? "px-3 py-1.5 text-xs" : "px-2 py-0.5 text-[11px]"} ${styles[status]}`}>
+      <span className={`inline-flex items-center justify-center rounded ${size === "md" ? "w-3.5 h-3.5" : "w-3 h-3"} border ${status === "paid" ? "bg-emerald-600 border-emerald-600" : status === "partial" ? "bg-sky-500 border-sky-500" : "border-slate-300 bg-white"}`}>
+        {status === "paid" && (
           <svg viewBox="0 0 12 12" className="w-2.5 h-2.5 text-white" fill="none" stroke="currentColor" strokeWidth="2.5">
             <path d="M2.5 6.5l2.5 2.5 4.5-5.5" strokeLinecap="round" strokeLinejoin="round" />
           </svg>
         )}
+        {status === "partial" && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
       </span>
-      {received ? "Paid" : "Payment due"}
+      {label}
     </button>
+  );
+}
+
+function PaymentEditor({ clientName, monthName, bill, received, onSave, onClose }: {
+  clientName: string;
+  monthName: string;
+  bill: number;
+  received: number;
+  onSave: (action: { full: true } | { amount: number } | { clear: true }) => void;
+  onClose: () => void;
+}) {
+  // Entering "money just in" is how payments arrive, so that is the default;
+  // the running total is shown alongside so the maths is visible.
+  const [incoming, setIncoming] = useState("");
+  const add = Number(incoming.replace(/[^0-9.]/g, "")) || 0;
+  const after = Math.min(received + add, bill);
+  const remaining = Math.max(bill - received, 0);
+
+  return (
+    <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4" onClick={onClose}>
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm" onClick={e => e.stopPropagation()}>
+        <div className="px-5 py-4 border-b border-slate-100">
+          <p className="text-xs text-slate-400">Record payment · {monthName}</p>
+          <h3 className="font-semibold text-slate-900">{clientName}</h3>
+        </div>
+        <div className="px-5 py-4 space-y-3">
+          <div className="grid grid-cols-3 gap-2 text-center">
+            {[
+              { label: "Billed", value: fmt(bill), cls: "text-slate-800" },
+              { label: "Received", value: fmt(received), cls: "text-emerald-700" },
+              { label: "Remaining", value: fmt(remaining), cls: remaining > 0 ? "text-rose-700" : "text-emerald-700" },
+            ].map(t => (
+              <div key={t.label} className="bg-slate-50 rounded-lg py-2">
+                <p className="text-[11px] text-slate-500">{t.label}</p>
+                <p className={`text-sm font-bold ${t.cls}`}>{t.value}</p>
+              </div>
+            ))}
+          </div>
+          {remaining > 0 && (
+            <label className="block">
+              <span className="block text-xs font-medium text-slate-600 mb-1">Amount just received (₹)</span>
+              <input autoFocus inputMode="decimal" value={incoming} onChange={e => setIncoming(e.target.value)}
+                onKeyDown={e => { if (e.key === "Enter" && add > 0) onSave({ amount: received + add }); }}
+                placeholder={String(remaining)}
+                className="w-full px-3 py-2.5 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-violet-500" />
+              {add > 0 && (
+                <span className="block text-[11px] text-slate-500 mt-1">
+                  Total received becomes {fmt(after)}
+                  {after >= bill ? " — paid in full" : ` · ${fmt(bill - after)} still due`}
+                </span>
+              )}
+            </label>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-2 px-5 py-4 border-t border-slate-100">
+          {received > 0 && (
+            <button onClick={() => { if (confirm("Clear every payment recorded for this month?")) onSave({ clear: true }); }}
+              className="px-3 py-2 text-xs text-rose-600 hover:bg-rose-50 rounded-lg">Clear</button>
+          )}
+          <div className="flex-1" />
+          {remaining > 0 && (
+            <button onClick={() => onSave({ full: true })}
+              className="px-3 py-2 text-xs font-medium text-emerald-700 border border-emerald-200 rounded-lg hover:bg-emerald-50">
+              Mark fully paid
+            </button>
+          )}
+          <button onClick={() => add > 0 ? onSave({ amount: received + add }) : onClose()}
+            className="px-4 py-2 text-xs font-medium bg-violet-600 text-white rounded-lg hover:bg-violet-700">
+            {add > 0 ? "Record" : "Close"}
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
