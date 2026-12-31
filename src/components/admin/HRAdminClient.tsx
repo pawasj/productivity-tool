@@ -460,7 +460,12 @@ export default function HRAdminClient({ adminProfile, members: initMembers }: Pr
                               {m.full_name?.charAt(0)?.toUpperCase()}
                             </div>
                             <div>
-                              <p className="font-medium text-slate-800">{m.full_name}</p>
+                              <p className="font-medium text-slate-800">
+                                {m.full_name}
+                                {m.employment_status === "discontinued" && (
+                                  <span className="ml-1.5 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-700">former</span>
+                                )}
+                              </p>
                               <p className="text-xs text-slate-400">{m.email}</p>
                             </div>
                           </div>
