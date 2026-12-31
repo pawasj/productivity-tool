@@ -4,10 +4,10 @@ import { useState, useEffect, useCallback } from "react";
 import { createClient } from "@/lib/supabase";
 import { useRouter } from "next/navigation";
 import {
-  Briefcase, CheckSquare, ListTodo, Lightbulb, Loader2, ArrowRight, PhoneCall,
+  Briefcase, CheckSquare, Loader2, ArrowRight,
   CalendarClock, ClipboardCheck, ExternalLink, Wallet,
 } from "lucide-react";
-import type { Vertical, Todo, Idea, Profile } from "@/lib/types";
+import type { Vertical, Todo, Profile } from "@/lib/types";
 import { canAccess } from "@/lib/access-client";
 
 const supabase = createClient();
@@ -36,13 +36,11 @@ const ACTIVE_STATUSES = ["draft", "pitched", "planning", "negotiation"];
 export default function CollatedOverview({ verticals, userId, profile, focusVerticalId }: Props) {
   const showPipeline = canAccess(profile, "sales_pipeline");
   const showTasks = canAccess(profile, "tasks");
-  const showIdeas = canAccess(profile, "idea_dump");
   const router = useRouter();
   const [loading, setLoading] = useState(true);
   const [leads, setLeads] = useState<LeadLite[]>([]);
   const [briefs, setBriefs] = useState<BriefLite[]>([]);
   const [todos, setTodos] = useState<TodoLite[]>([]);
-  const [ideas, setIdeas] = useState<Idea[]>([]);
   const [pendingLeaves, setPendingLeaves] = useState<Array<{ id: string; leave_type: string; from_date: string; to_date: string; days: number; profiles?: { full_name?: string } }>>([]);
   const [meetings, setMeetings] = useState<Array<{ id: string; summary?: string; start_time: string; meet_link?: string }>>([]);
   // Approved-but-unpaid reimbursements — admins only, enforced server-side
@@ -53,11 +51,10 @@ export default function CollatedOverview({ verticals, userId, profile, focusVert
 
   const load = useCallback(async () => {
     setLoading(true);
-    const [l, b, t, i] = await Promise.all([
+    const [l, b, t] = await Promise.all([
       supabase.from("leads").select("id, company_name, status, deal_value, monthly_value, engagement_type, vertical_id, created_by, our_poc_id"),
       supabase.from("client_briefs").select("id, brand_name, status, total_budget, budget, vertical_id, created_by"),
-      supabase.from("todos").select("*").eq("completed", false).order("created_at", { ascending: false }),
-      supabase.from("ideas").select("*, profiles(full_name)").order("created_at", { ascending: false }).limit(200),
+      supabase.from("todos").select("*").eq("completed", false).not("assigned_to", "is", null).order("created_at", { ascending: false }),
     ]);
     // Members see only their own leads/briefs on the dashboard; admins see all
     const admin = profile?.role === "admin";
@@ -66,7 +63,6 @@ export default function CollatedOverview({ verticals, userId, profile, focusVert
     setLeads(admin ? allLeads : allLeads.filter(x => x.created_by === userId || x.our_poc_id === userId));
     setBriefs(admin ? allBriefs : allBriefs.filter(x => x.created_by === userId));
     setTodos((t.data || []) as TodoLite[]);
-    setIdeas((i.data || []) as Idea[]);
     setLoading(false);
 
     // Secondary widgets — leave approvals (managers/admins) + upcoming meetings
@@ -102,7 +98,6 @@ export default function CollatedOverview({ verticals, userId, profile, focusVert
   const activeBriefs = briefs.filter(b => ACTIVE_STATUSES.includes(String(b.status || "draft")));
   const pipelineValue = activeLeads.reduce((s, l) => s + (l.engagement_type === "retainer" ? (l.monthly_value || 0) : (l.deal_value || 0)), 0)
     + activeBriefs.reduce((s, b) => s + (Number(b.total_budget ?? b.budget) || 0), 0);
-  const myTodos = todos.filter(t => t.user_id === userId && !t.assigned_to);
   const teamTasks = todos.filter(t => (t.assigned_to || []).length > 0);
 
   return (
@@ -112,8 +107,6 @@ export default function CollatedOverview({ verticals, userId, profile, focusVert
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           {showPipeline && <Kpi label="Active Pipeline" value={fmtL(pipelineValue)} sub={`${activeLeads.length + activeBriefs.length} deals in play`} color="bg-indigo-600" onClick={() => router.push("/dashboard/pipeline")} />}
           {showTasks && <Kpi label="Open Team Tasks" value={String(teamTasks.length)} sub="across all members" color="bg-blue-600" onClick={() => router.push("/dashboard/tasks")} />}
-          <Kpi label="My To-Dos" value={String(myTodos.length)} sub="pending personal items" color="bg-teal-600" onClick={() => router.push("/dashboard/todos")} />
-          {showIdeas && <Kpi label="Ideas Captured" value={String(ideas.length)} sub="team idea dump" color="bg-amber-500" onClick={() => router.push("/dashboard/ideas")} />}
         </div>
       )}
 
@@ -206,9 +199,7 @@ export default function CollatedOverview({ verticals, userId, profile, focusVert
         const vValue = vLeads.reduce((s, l) => s + (l.engagement_type === "retainer" ? (l.monthly_value || 0) : (l.deal_value || 0)), 0)
           + vBriefs.reduce((s, b) => s + (Number(b.total_budget ?? b.budget) || 0), 0);
         const vTasks = todos.filter(t => t.vertical_id === v.id && (t.assigned_to || []).length > 0);
-        const vMyTodos = todos.filter(t => t.vertical_id === v.id && t.user_id === userId && !t.assigned_to);
-        const vIdeas = ideas.filter(i => i.vertical_id === v.id);
-        const isEmpty = (showPipeline ? vLeads.length + vBriefs.length : 0) + (showTasks ? vTasks.length : 0) + vMyTodos.length + (showIdeas ? vIdeas.length : 0) === 0;
+        const isEmpty = (showPipeline ? vLeads.length + vBriefs.length : 0) + (showTasks ? vTasks.length : 0) === 0;
         if (isEmpty && !focusVerticalId) return null;
 
         return (
@@ -247,49 +238,11 @@ export default function CollatedOverview({ verticals, userId, profile, focusVert
                 ))}
               </Section>}
 
-              {/* My to-dos */}
-              <Section title="My To-Dos" icon={ListTodo} color="#0d9488" count={vMyTodos.length}
-                onOpen={() => router.push("/dashboard/todos")}>
-                {vMyTodos.slice(0, 4).map(t => (
-                  <div key={t.id} className="flex items-center gap-1.5 py-1">
-                    {(t.kind || "todo") === "follow_up"
-                      ? <PhoneCall className="w-3 h-3 text-sky-400 shrink-0" />
-                      : <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${t.priority === "high" ? "bg-rose-400" : t.priority === "medium" ? "bg-amber-400" : "bg-slate-300"}`} />}
-                    <span className="text-xs text-slate-700 truncate">{t.title}</span>
-                    {t.due_date && new Date(t.due_date) < new Date() && <span className="text-[10px] text-rose-500 font-semibold shrink-0">overdue</span>}
-                  </div>
-                ))}
-              </Section>
-
-              {/* Ideas */}
-              {showIdeas && <Section title="Ideas" icon={Lightbulb} color="#f59e0b" count={vIdeas.length}
-                onOpen={() => router.push("/dashboard/ideas")}>
-                {vIdeas.slice(0, 3).map(i => (
-                  <p key={i.id} className="text-xs text-slate-600 py-1 line-clamp-2 leading-snug">
-                    💡 {i.content}
-                  </p>
-                ))}
-              </Section>}
             </div>
           </div>
         );
       })}
 
-      {/* Items with no vertical */}
-      {!focusVerticalId && (() => {
-        const noVertTodos = todos.filter(t => !t.vertical_id && t.user_id === userId && !t.assigned_to);
-        if (noVertTodos.length === 0) return null;
-        return (
-          <div className="bg-white rounded-2xl border border-slate-200 p-4">
-            <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">General (no vertical) — my to-dos</p>
-            <div className="flex flex-wrap gap-2">
-              {noVertTodos.slice(0, 8).map(t => (
-                <span key={t.id} className="text-xs bg-slate-100 text-slate-600 px-2.5 py-1 rounded-full">{t.title}</span>
-              ))}
-            </div>
-          </div>
-        );
-      })()}
     </div>
   );
 }

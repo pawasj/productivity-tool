@@ -8,8 +8,8 @@ import { createClient } from "@/lib/supabase";
 import {
   LayoutDashboard, Briefcase, Network, UserCircle,
   LogOut, ChevronRight, Shield,
-  Building2, BarChart3, Users2, FileBarChart2, Share2,
-  CheckSquare, IndianRupee, Radio, ListTodo, Lightbulb, HeartHandshake, Megaphone,
+  Building2, BarChart3, Users2, FileBarChart2,
+  CheckSquare, IndianRupee, Radio, Megaphone,
   Menu, X, Radar, UserPlus,
 } from "lucide-react";
 import type { Profile } from "@/lib/types";
@@ -30,9 +30,6 @@ const NAV_ITEMS = [
   { href: "/dashboard/clients", icon: Users2, label: "Client Details", module: "client_details" as const },
   { href: "/dashboard/reports", icon: FileBarChart2, label: "Reports", module: "reports" as const },
   { href: "/dashboard/tasks", icon: CheckSquare, label: "Tasks", module: "tasks" as const },
-  { href: "/dashboard/todos", icon: ListTodo, label: "To-Dos", module: "todos" as const },
-  { href: "/dashboard/ideas", icon: Lightbulb, label: "Idea Dump", module: "idea_dump" as const },
-  { href: "/dashboard/friends", icon: HeartHandshake, label: "Friends of BCC", module: "friends_of_bcc" as const },
   { href: "/dashboard/salary", icon: IndianRupee, label: "Salary & Payouts", module: "salary" as const },
   { href: "/dashboard/vendors", icon: Building2, label: "Vendor Management", module: "vendor_management" as const },
   { href: "/dashboard/owned-media", icon: Radio, label: "Owned Media", module: "owned_media" as const },
