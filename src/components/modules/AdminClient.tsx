@@ -36,6 +36,9 @@ export default function AdminClient({ members: initialMembers, currentUser }: Pr
   const [inviteRole, setInviteRole] = useState<"member" | "admin" | "hrms">("member");
   const [inviteSalary, setInviteSalary] = useState<SalaryStructure>(() => emptySalary(new Date().toISOString().slice(0, 7)));
   const [showInviteSalary, setShowInviteSalary] = useState(false);
+  const [showFormer, setShowFormer] = useState(false);
+  const [offboarding, setOffboarding] = useState<{ member: Profile; exit_date: string; reason: string } | null>(null);
+  const [offboardSaving, setOffboardSaving] = useState(false);
   const [invitePassword, setInvitePassword] = useState("");
   const [inviteDept, setInviteDept] = useState("");
   const [inviteDesignation, setInviteDesignation] = useState("");
@@ -120,8 +123,34 @@ export default function AdminClient({ members: initialMembers, currentUser }: Pr
     if (data) setMembers(members.map((m) => m.id === member.id ? data as Profile : m));
   }
 
+  async function setEmploymentStatus(member: Profile, action: "discontinue" | "reactivate", exit_date?: string, exit_reason?: string) {
+    setOffboardSaving(true);
+    const res = await fetch("/api/admin/employee-status", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: member.id, action, exit_date, exit_reason }),
+    });
+    const json = await res.json().catch(() => ({}));
+    setOffboardSaving(false);
+    if (!res.ok || json.error) { alert(json.error || "Couldn't update employment status"); return false; }
+    setMembers(members.map(m => m.id === member.id ? json.profile as Profile : m));
+    return true;
+  }
+
   async function removeUser(member: Profile) {
-    if (!confirm(`Remove ${member.full_name} (${member.email})?\n\nTheir account will be deleted and they will no longer be able to log in. This cannot be undone.`)) return;
+    // Deleting erases them from salary history, leaves and documents. Most of
+    // the time "Discontinue" is what's wanted, so say so before going further.
+    const typed = prompt(
+      `Permanently delete ${member.full_name}?\n\n` +
+      `This deletes their account and removes them from salary history, leave records and documents. It cannot be undone.\n\n` +
+      `If they've left the company, use "Discontinue" instead — it blocks sign-in but keeps their records.\n\n` +
+      `To delete anyway, type their name exactly:`,
+    );
+    if (typed === null) return;
+    if (typed.trim().toLowerCase() !== (member.full_name || "").trim().toLowerCase()) {
+      alert("The name didn't match, so nothing was deleted.");
+      return;
+    }
     const res = await fetch("/api/admin/delete-user", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -269,6 +298,12 @@ export default function AdminClient({ members: initialMembers, currentUser }: Pr
           <div className="px-5 py-4 border-b border-slate-100 flex items-center gap-2">
             <Users className="w-4 h-4 text-slate-500" />
             <h2 className="font-semibold text-slate-800">Team Members</h2>
+            {members.some(m => m.employment_status === "discontinued") && (
+              <label className="ml-auto flex items-center gap-1.5 text-xs text-slate-500 cursor-pointer">
+                <input type="checkbox" checked={showFormer} onChange={e => setShowFormer(e.target.checked)} className="accent-indigo-600" />
+                Show former employees ({members.filter(m => m.employment_status === "discontinued").length})
+              </label>
+            )}
           </div>
           <div className="overflow-x-auto">
           <table className="w-full min-w-[700px]">
@@ -282,8 +317,8 @@ export default function AdminClient({ members: initialMembers, currentUser }: Pr
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-50">
-              {members.map((member) => (
-                <tr key={member.id} className="hover:bg-slate-50 transition-colors">
+              {members.filter(m => showFormer || m.employment_status !== "discontinued").map((member) => (
+                <tr key={member.id} className={`hover:bg-slate-50 transition-colors ${member.employment_status === "discontinued" ? "opacity-60" : ""}`}>
                   <td className="px-5 py-3">
                     <div className="flex items-center gap-3">
                       <div className="w-8 h-8 rounded-full bg-indigo-100 flex items-center justify-center text-indigo-700 font-semibold text-sm">
@@ -292,6 +327,11 @@ export default function AdminClient({ members: initialMembers, currentUser }: Pr
                       <div>
                         <p className="text-sm font-medium text-slate-900">{member.full_name}</p>
                         {member.id === currentUser.id && <p className="text-xs text-indigo-500">You</p>}
+                        {member.employment_status === "discontinued" && (
+                          <p className="text-xs text-rose-600">
+                            Discontinued{member.exit_date ? ` · left ${formatDate(member.exit_date)}` : ""}
+                          </p>
+                        )}
                       </div>
                     </div>
                   </td>
@@ -341,11 +381,24 @@ export default function AdminClient({ members: initialMembers, currentUser }: Pr
                             <option value="hrms">HRMS</option>
                             <option value="admin">Admin</option>
                           </select>
+                          {member.employment_status === "discontinued" ? (
+                            <button
+                              onClick={() => { if (confirm(`Reactivate ${member.full_name}? They'll be able to sign in again and salaries will resume.`)) setEmploymentStatus(member, "reactivate"); }}
+                              className="text-xs text-emerald-600 hover:text-emerald-800 hover:bg-emerald-50 px-2.5 py-1 rounded-lg transition-colors">
+                              Reactivate
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => setOffboarding({ member, exit_date: new Date().toISOString().slice(0, 10), reason: "" })}
+                              className="text-xs text-amber-600 hover:text-amber-800 hover:bg-amber-50 px-2.5 py-1 rounded-lg transition-colors">
+                              Discontinue
+                            </button>
+                          )}
                           <button
                             onClick={() => removeUser(member)}
                             className="text-xs text-rose-500 hover:text-rose-700 hover:bg-rose-50 px-2.5 py-1 rounded-lg transition-colors"
                           >
-                            Remove
+                            Delete
                           </button>
                         </>
                       )}
@@ -360,7 +413,48 @@ export default function AdminClient({ members: initialMembers, currentUser }: Pr
 
         </>)}
 
-        {/* Invite Modal */}
+        {offboarding && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50 flex items-center justify-center p-4" onClick={() => setOffboarding(null)}>
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md" onClick={e => e.stopPropagation()}>
+            <div className="px-5 py-4 border-b border-slate-100">
+              <h3 className="font-semibold text-slate-900">Discontinue {offboarding.member.full_name}</h3>
+              <p className="text-xs text-slate-500 mt-0.5">For someone who has left the company</p>
+            </div>
+            <div className="p-5 space-y-4">
+              <ul className="text-sm text-slate-600 space-y-1.5 list-disc pl-5">
+                <li>They can no longer sign in</li>
+                <li>Salaries stop being pre-filled after their last month</li>
+                <li>Salary history, leaves and documents are kept</li>
+                <li>You can reactivate them later</li>
+              </ul>
+              <label className="block">
+                <span className="block text-xs font-medium text-slate-600 mb-1">Last working day</span>
+                <input type="date" value={offboarding.exit_date}
+                  onChange={e => setOffboarding({ ...offboarding, exit_date: e.target.value })}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-amber-500" />
+              </label>
+              <label className="block">
+                <span className="block text-xs font-medium text-slate-600 mb-1">Reason <span className="text-slate-400">(optional, admins only)</span></span>
+                <input value={offboarding.reason} onChange={e => setOffboarding({ ...offboarding, reason: e.target.value })}
+                  placeholder="e.g. Resigned, contract ended"
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-amber-500" />
+              </label>
+            </div>
+            <div className="flex gap-2 px-5 py-4 border-t border-slate-100">
+              <button onClick={() => setOffboarding(null)} className="flex-1 py-2.5 text-sm text-slate-600 hover:bg-slate-100 rounded-lg">Cancel</button>
+              <button disabled={offboardSaving}
+                onClick={async () => {
+                  if (await setEmploymentStatus(offboarding.member, "discontinue", offboarding.exit_date, offboarding.reason)) setOffboarding(null);
+                }}
+                className="flex-1 py-2.5 text-sm font-medium bg-amber-600 text-white rounded-lg hover:bg-amber-700 disabled:opacity-60">
+                {offboardSaving ? "Discontinuing…" : "Discontinue"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Invite Modal */}
         {showInvite && (
           <div className="fixed inset-0 bg-black/30 backdrop-blur-sm flex items-center justify-center z-50 p-4">
             <div className="bg-white rounded-2xl w-full max-w-md shadow-2xl animate-fade-in flex flex-col max-h-[90vh]">

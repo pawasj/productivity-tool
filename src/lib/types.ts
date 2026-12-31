@@ -100,6 +100,10 @@ export interface Profile {
   employee_id?: string;
   date_of_joining?: string;
   employment_type?: "full_time" | "part_time" | "contract" | "intern" | "freelancer";
+  /** Discontinued people keep their records but cannot sign in */
+  employment_status?: "active" | "discontinued";
+  exit_date?: string;
+  exit_reason?: string;
   access_levels?: AppModule[];
   created_at: string;
   google_calendar_token?: Record<string, unknown>;

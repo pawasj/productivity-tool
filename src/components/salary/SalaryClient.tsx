@@ -153,7 +153,8 @@ export default function SalaryClient({ userId, verticals, members: initialMember
 
   // Build roster from profiles + vendors
   const rosterPeople: RosterPerson[] = [
-    ...members.map(m => ({
+    // A discontinued employee still appears for the months they worked
+    ...members.filter(m => !(m.employment_status === "discontinued" && m.exit_date && month > m.exit_date.slice(0, 7))).map(m => ({
       key: `emp-${m.id}`,
       source_id: m.id,
       name: m.full_name || "Unknown",
