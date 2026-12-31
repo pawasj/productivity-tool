@@ -6,11 +6,12 @@ import type { Profile, LeaveApplication, CompanyHoliday, AppModule, EmployeeBank
 import { ALL_MODULES, MODULE_LABELS } from "@/lib/types";
 import SalaryStructureFields from "./SalaryStructureFields";
 import { emptySalary, hasSalary, toSalaryRow, type SalaryStructure } from "@/lib/salary";
+import { financialYear } from "@/lib/leave-period";
 import {
   Users, Calendar, ClipboardList, Save, Plus, Trash2,
   CheckCircle2, XCircle, Loader2, AlertCircle,
   Landmark, FileSpreadsheet, Download, ExternalLink, Search, ShieldAlert,
-  BadgeCheck, Eye, EyeOff, FileText,
+  BadgeCheck, Eye, EyeOff, FileText, FolderArchive, Sheet,
 } from "lucide-react";
 
 const HR_TABS = [
@@ -19,7 +20,26 @@ const HR_TABS = [
   { id: "leaves", label: "All Leave Approvals", icon: ClipboardList },
   { id: "bank", label: "Bank Details", icon: Landmark },
   { id: "kyc", label: "Creator KYC", icon: BadgeCheck },
+  { id: "exports", label: "HR Exports", icon: FolderArchive },
 ];
+
+// Quick ranges for the leave report
+function periodPresets() {
+  const now = new Date();
+  const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const monthStart = (y: number, m: number) => iso(new Date(y, m, 1));
+  const monthEnd = (y: number, m: number) => iso(new Date(y, m + 1, 0));
+  const y = now.getFullYear(), m = now.getMonth();
+  const fy = financialYear(now);
+  const lastFyStart = `${Number(fy.from.slice(0, 4)) - 1}-04-01`;
+  return [
+    { label: "This month", from: monthStart(y, m), to: monthEnd(y, m) },
+    { label: "Last month", from: monthStart(y, m - 1), to: monthEnd(y, m - 1) },
+    { label: fy.label, from: fy.from, to: fy.to },
+    { label: `FY ${lastFyStart.slice(0, 4)}-${fy.from.slice(2, 4)}`, from: lastFyStart, to: `${fy.from.slice(0, 4)}-03-31` },
+    { label: "Last 12 months", from: iso(new Date(y, m - 11, 1)), to: monthEnd(y, m) },
+  ];
+}
 
 interface KycRow {
   id: string;
@@ -102,6 +122,11 @@ export default function HRAdminClient({ adminProfile, members: initMembers }: Pr
   const [kycSearch, setKycSearch] = useState("");
   const [revealed, setRevealed] = useState<Set<string>>(new Set());
   const [opening, setOpening] = useState<string | null>(null);
+  const [period, setPeriod] = useState(() => { const p = periodPresets()[0]; return { from: p.from, to: p.to }; });
+  const [leaveExporting, setLeaveExporting] = useState(false);
+  const [leaveSheet, setLeaveSheet] = useState<{ url: string; employees: number; leaves: number; totalDays: number } | null>(null);
+  const [docsFor, setDocsFor] = useState("");
+  const [docsExporting, setDocsExporting] = useState(false);
 
   useEffect(() => {
     if (hrTab === "leaves") fetchLeaves();
@@ -222,6 +247,45 @@ export default function HRAdminClient({ adminProfile, members: initMembers }: Pr
       setMsg({ type: "error", text: (e as Error).message });
     }
     setOpening(null);
+  }
+
+  async function exportLeaves() {
+    setLeaveExporting(true); setLeaveSheet(null);
+    try {
+      const res = await fetch("/api/admin/hr-export/leaves-sheet", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(period),
+      });
+      const json = await res.json();
+      if (!res.ok || json.error) throw new Error(json.error || `Export failed (${res.status})`);
+      setLeaveSheet(json);
+      window.open(json.url, "_blank", "noopener,noreferrer");
+    } catch (e) {
+      setMsg({ type: "error", text: (e as Error).message });
+    }
+    setLeaveExporting(false);
+  }
+
+  async function exportDocuments() {
+    setDocsExporting(true);
+    try {
+      const res = await fetch(`/api/admin/hr-export/documents${docsFor ? `?user_id=${docsFor}` : ""}`);
+      if (!res.ok) {
+        const json = await res.json().catch(() => ({}));
+        throw new Error(json.error || `Export failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const name = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "")?.[1] || "employee-documents.zip";
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url; a.download = name; a.click();
+      URL.revokeObjectURL(url);
+      setMsg({ type: "success", text: `Downloaded ${name} — see _manifest.csv inside for anything that couldn't be included.` });
+    } catch (e) {
+      setMsg({ type: "error", text: (e as Error).message });
+    }
+    setDocsExporting(false);
   }
 
   async function fetchHolidays() {
@@ -730,6 +794,80 @@ export default function HRAdminClient({ adminProfile, members: initMembers }: Pr
           </div>
         );
       })()}
+
+      {/* ── HR EXPORTS ── */}
+      {hrTab === "exports" && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-2">
+                <Sheet className="w-4 h-4 text-emerald-600" /> Approved leaves report
+              </h3>
+              <p className="text-xs text-slate-500 mt-1">
+                Google Sheet with per-employee totals by leave type, every approved leave in the period, and the employee directory.
+                Leaves that cross the period&apos;s edges count only the days inside it.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {periodPresets().map(p => (
+                <button key={p.label} onClick={() => setPeriod({ from: p.from, to: p.to })}
+                  className={`px-2.5 py-1 text-xs rounded-full border transition-colors ${period.from === p.from && period.to === p.to ? "bg-emerald-50 border-emerald-300 text-emerald-800" : "border-slate-200 text-slate-600 hover:border-slate-300"}`}>
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <HRField label="From">
+                <input type="date" value={period.from} max={period.to} onChange={e => setPeriod(p => ({ ...p, from: e.target.value }))} className={inputCls} />
+              </HRField>
+              <HRField label="To">
+                <input type="date" value={period.to} min={period.from} onChange={e => setPeriod(p => ({ ...p, to: e.target.value }))} className={inputCls} />
+              </HRField>
+            </div>
+            <button onClick={exportLeaves} disabled={leaveExporting || !period.from || !period.to || period.from > period.to}
+              className="w-full flex items-center justify-center gap-2 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-medium rounded-lg disabled:opacity-60">
+              {leaveExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <FileSpreadsheet className="w-4 h-4" />}
+              {leaveExporting ? "Building sheet…" : "Create Google Sheet"}
+            </button>
+            {leaveSheet && (
+              <a href={leaveSheet.url} target="_blank" rel="noopener noreferrer"
+                className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 hover:text-emerald-800">
+                <ExternalLink className="w-3.5 h-3.5" />
+                Open sheet — {leaveSheet.employees} employee{leaveSheet.employees === 1 ? "" : "s"}, {leaveSheet.leaves} leave{leaveSheet.leaves === 1 ? "" : "s"}, {leaveSheet.totalDays} days
+              </a>
+            )}
+            <p className="text-[11px] text-slate-400">Needs Google connected under My Profile → Calendar. The sheet is created privately in your Drive.</p>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-2">
+                <FolderArchive className="w-4 h-4 text-indigo-600" /> Employee documents
+              </h3>
+              <p className="text-xs text-slate-500 mt-1">
+                A ZIP with one folder per person — Aadhaar, PAN, offer letters and the rest — plus a manifest listing every document.
+              </p>
+            </div>
+            <HRField label="Whose documents">
+              <select value={docsFor} onChange={e => setDocsFor(e.target.value)} className={inputCls}>
+                <option value="">Everyone</option>
+                {members.map(m => (
+                  <option key={m.id} value={m.id}>{m.full_name}{m.employment_status === "discontinued" ? " (former)" : ""}</option>
+                ))}
+              </select>
+            </HRField>
+            <button onClick={exportDocuments} disabled={docsExporting}
+              className="w-full flex items-center justify-center gap-2 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg disabled:opacity-60">
+              {docsExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+              {docsExporting ? "Zipping…" : "Download ZIP"}
+            </button>
+            <div className="flex items-start gap-2 px-3 py-2 bg-rose-50 border border-rose-100 rounded-lg">
+              <ShieldAlert className="w-3.5 h-3.5 text-rose-500 shrink-0 mt-0.5" />
+              <p className="text-[11px] text-rose-700">Identity documents. Store the ZIP securely and delete it when you&apos;re done.</p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── CREATOR KYC ── */}
       {hrTab === "kyc" && (() => {
