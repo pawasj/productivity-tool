@@ -23,8 +23,10 @@ export async function POST() {
       .not("next_follow_up", "is", null)
       .lte("next_follow_up", today)
       .not("status", "in", "(completed,lost)"),
+    // Team tasks only — the personal To-Dos panel has been retired
     svc.from("todos")
       .select("id, title, due_date, user_id, assigned_to, kind")
+      .not("assigned_to", "is", null)
       .eq("completed", false)
       .not("due_date", "is", null)
       .lte("due_date", today),
@@ -37,7 +39,7 @@ export async function POST() {
   for (const b of (briefs || []) as Record<string, string>[]) {
     if (b.created_by) candidates.push({ user_id: b.created_by, ref: `brief:${b.id}:${b.next_follow_up}`, name: b.brand_name, due: b.next_follow_up });
   }
-  // Due to-dos and tasks — remind the owner and every assignee
+  // Due tasks — remind the owner and every assignee
   for (const t of (dueTodos || []) as Array<{ id: string; title: string; due_date: string; user_id: string; assigned_to?: string[] | null; kind?: string }>) {
     const recipients = new Set<string>([t.user_id, ...(t.assigned_to || [])]);
     for (const uid of recipients) {
@@ -73,7 +75,7 @@ export async function POST() {
       body: kind === "todo"
         ? `${c.name} — due ${dueLabel} [${c.ref}]`
         : `Follow up with ${c.name} — due ${dueLabel} [${c.ref}]`,
-      link: kind === "todo" ? "/dashboard/todos" : kind === "brief" ? "/dashboard/distro" : "/dashboard/pipeline",
+      link: kind === "todo" ? "/dashboard/tasks" : kind === "brief" ? "/dashboard/distro" : "/dashboard/pipeline",
       read: false,
       created_at: new Date().toISOString(),
     };
