@@ -4,6 +4,8 @@ import { useState, useEffect } from "react";
 import { createClient } from "@/lib/supabase";
 import type { Profile, LeaveApplication, CompanyHoliday, AppModule, EmployeeBankDetails } from "@/lib/types";
 import { ALL_MODULES, MODULE_LABELS } from "@/lib/types";
+import SalaryStructureFields from "./SalaryStructureFields";
+import { emptySalary, hasSalary, toSalaryRow, type SalaryStructure } from "@/lib/salary";
 import {
   Users, Calendar, ClipboardList, Save, Plus, Trash2,
   CheckCircle2, XCircle, Loader2, AlertCircle,
@@ -82,6 +84,8 @@ export default function HRAdminClient({ adminProfile, members: initMembers }: Pr
   const [leaves, setLeaves] = useState<LeaveApplication[]>([]);
   const [holidays, setHolidays] = useState<CompanyHoliday[]>([]);
   const [editingMember, setEditingMember] = useState<Partial<Profile> | null>(null);
+  const [editSalary, setEditSalary] = useState<SalaryStructure | null>(null);
+  const [salaryExisted, setSalaryExisted] = useState(false);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [leaveFilter, setLeaveFilter] = useState("pending");
@@ -231,6 +235,16 @@ export default function HRAdminClient({ adminProfile, members: initMembers }: Pr
   }
 
   // ── Team Management ────────────────────────────────────────────────────────
+  async function openEdit(m: Profile) {
+    setEditingMember({ ...m });
+    setEditSalary(null);
+    setSalaryExisted(false);
+    // Admin-only table; RLS returns nothing for anyone else
+    const { data } = await supabase.from("salary_structures").select("*").eq("user_id", m.id).maybeSingle();
+    setEditSalary(data ? (data as SalaryStructure) : emptySalary(new Date().toISOString().slice(0, 7)));
+    setSalaryExisted(!!data);
+  }
+
   async function saveMember() {
     if (!editingMember?.id) return;
     setSaving(true);
@@ -246,11 +260,30 @@ export default function HRAdminClient({ adminProfile, members: initMembers }: Pr
       phone: editingMember.phone,
       access_levels: editingMember.access_levels || [],
     }).eq("id", editingMember.id);
+    if (error) { setSaving(false); flash("error", error.message); return; }
+
+    // Salary: save when there is one, remove it when every figure was cleared
+    let salaryNote = "";
+    if (editSalary && hasSalary(editSalary)) {
+      const { data: { user } } = await supabase.auth.getUser();
+      const { error: salErr } = await supabase.from("salary_structures").upsert({
+        ...toSalaryRow(editSalary),
+        user_id: editingMember.id,
+        updated_by: user?.id,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: "user_id" });
+      if (salErr) { setSaving(false); flash("error", `Saved details, but not the salary: ${salErr.message}`); return; }
+      salaryNote = " and salary";
+    } else if (editSalary && salaryExisted) {
+      await supabase.from("salary_structures").delete().eq("user_id", editingMember.id);
+      salaryNote = " (salary removed)";
+    }
+
     setSaving(false);
-    if (error) { flash("error", error.message); return; }
     setMembers(members.map(m => m.id === editingMember.id ? { ...m, ...editingMember } as Profile : m));
     setEditingMember(null);
-    flash("success", "Member updated");
+    setEditSalary(null);
+    flash("success", `Member${salaryNote ? " details" + salaryNote : ""} updated`);
   }
 
   // ── Leave Approval ─────────────────────────────────────────────────────────
@@ -352,6 +385,7 @@ export default function HRAdminClient({ adminProfile, members: initMembers }: Pr
                     <option value="part_time">Part Time</option>
                     <option value="contract">Contract</option>
                     <option value="intern">Intern</option>
+                    <option value="freelancer">Freelancer</option>
                   </select>
                 </HRField>
                 <HRField label="Phone">
@@ -382,13 +416,27 @@ export default function HRAdminClient({ adminProfile, members: initMembers }: Pr
                 </div>
                 <p className="text-xs text-slate-400 mt-2">Admins automatically have full access regardless of selection.</p>
               </div>
+              {/* Salary */}
+              <div className="mt-5 pt-5 border-t border-slate-100">
+                <p className="text-xs font-semibold text-slate-700 uppercase tracking-wide mb-3">
+                  Salary {salaryExisted && <span className="normal-case font-normal text-emerald-600">· on file</span>}
+                </p>
+                {editSalary
+                  ? <SalaryStructureFields value={editSalary} onChange={setEditSalary} />
+                  : <div className="flex items-center gap-2 text-sm text-slate-400"><Loader2 className="w-4 h-4 animate-spin" /> Loading salary…</div>}
+                {salaryExisted && (
+                  <p className="text-[11px] text-slate-400 mt-2">
+                    A change applies to months not yet filled in. Months already in Salary &amp; Payouts keep their figures.
+                  </p>
+                )}
+              </div>
               <div className="flex gap-2 mt-5">
                 <button onClick={saveMember} disabled={saving}
                   className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg disabled:opacity-60">
                   {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
                   Save Changes
                 </button>
-                <button onClick={() => setEditingMember(null)} className="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg">Cancel</button>
+                <button onClick={() => { setEditingMember(null); setEditSalary(null); }} className="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg">Cancel</button>
               </div>
             </div>
           ) : (
@@ -447,7 +495,7 @@ export default function HRAdminClient({ adminProfile, members: initMembers }: Pr
                           {m.date_of_joining ? new Date(m.date_of_joining).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }) : "—"}
                         </td>
                         <td className="px-4 py-3">
-                          <button onClick={() => setEditingMember({ ...m })}
+                          <button onClick={() => openEdit(m)}
                             className="text-xs text-indigo-600 hover:text-indigo-800 font-medium">Edit</button>
                         </td>
                       </tr>

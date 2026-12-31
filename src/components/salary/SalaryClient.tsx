@@ -22,6 +22,15 @@ interface SalaryEntry {
   month: string;
   notes?: string;
   paid?: boolean;
+  /** Take-home after deductions, when filled from a salary structure */
+  net_amount?: number;
+  breakdown?: {
+    earnings?: Record<string, number>;
+    deductions?: Record<string, number>;
+    employer?: Record<string, number>;
+    gross?: number; net?: number; ctc?: number;
+  };
+  auto_filled?: boolean;
 }
 
 interface BankForm {
@@ -57,6 +66,22 @@ interface RosterPerson {
 const EMPTY_ADD = { name: "", type: "employee" as "employee" | "intern" | "freelancer", role: "", amount: "", vertical_id: "", notes: "" };
 
 const supabase = createClient();
+
+// Hover text listing the components of a pre-filled entry
+function breakdownText(e: { breakdown?: SalaryEntry["breakdown"]; amount: number; net_amount?: number }) {
+  const b = e.breakdown;
+  if (!b) return "";
+  const lines = (title: string, m?: Record<string, number>) =>
+    m && Object.keys(m).length
+      ? [title, ...Object.entries(m).map(([k, v]) => `  ${k}: ₹${v.toLocaleString("en-IN")}`)]
+      : [];
+  return [
+    ...lines("Earnings", b.earnings),
+    ...lines("Deductions", b.deductions),
+    ...lines("Employer contributions", b.employer),
+    `Gross ₹${(b.gross ?? e.amount).toLocaleString("en-IN")} · Net ₹${(b.net ?? e.net_amount ?? 0).toLocaleString("en-IN")}`,
+  ].join("\n");
+}
 
 function fmt(n: number) { return n ? `₹${n.toLocaleString("en-IN")}` : "—"; }
 function monthLabel(ym: string) {
@@ -154,9 +179,22 @@ export default function SalaryClient({ userId, verticals, members: initialMember
     })),
   ];
 
+  const [prefilled, setPrefilled] = useState(0);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
+      // Fill this month from salary structures first; it never overwrites an
+      // existing entry and never runs for future months
+      setPrefilled(0);
+      if (month <= new Date().toISOString().slice(0, 7)) {
+        const r = await fetch("/api/salary/prefill", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ month }),
+        }).then(x => x.json()).catch(() => ({}));
+        if (r?.created) setPrefilled(r.created);
+      }
       const [entriesRes, reimbRes] = await Promise.all([
         supabase.from("salary_entries").select("*").eq("month", month).order("member_name"),
         supabase.from("reimbursements")
@@ -425,7 +463,10 @@ export default function SalaryClient({ userId, verticals, members: initialMember
             </div>
             <div>
               <h1 className="text-xl font-bold text-slate-900">Salary & Payouts</h1>
-              <p className="text-sm text-slate-400">Roster auto-fetched · syncs to Expense Report & P&L</p>
+              <p className="text-sm text-slate-400">
+                Roster auto-fetched · syncs to Expense Report & P&L
+                {prefilled > 0 && <span className="text-emerald-600"> · {prefilled} salar{prefilled === 1 ? "y" : "ies"} pre-filled from salary structures</span>}
+              </p>
             </div>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
@@ -615,7 +656,16 @@ export default function SalaryClient({ userId, verticals, members: initialMember
                               </td>
                               <td className="px-4 py-3 text-right">
                                 {entry ? (
-                                  <span className="font-bold text-slate-900">{fmt(entry.amount)}</span>
+                                  <div>
+                                    <span className="font-bold text-slate-900">{fmt(entry.amount)}</span>
+                                    {entry.net_amount != null && entry.net_amount !== entry.amount && (
+                                      <p className="text-[11px] text-emerald-700 tabular-nums"
+                                        title={breakdownText(entry)}>
+                                        Net {fmt(entry.net_amount)}
+                                      </p>
+                                    )}
+                                    {entry.auto_filled && <p className="text-[10px] text-slate-400">from salary structure</p>}
+                                  </div>
                                 ) : (
                                   <span className="text-xs text-slate-300 italic">Not set</span>
                                 )}
