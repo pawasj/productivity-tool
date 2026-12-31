@@ -8,6 +8,8 @@ import type { Profile, AppModule } from "@/lib/types";
 import { ALL_MODULES, MODULE_LABELS } from "@/lib/types";
 import { formatDate } from "@/lib/utils";
 import HRAdminClient from "@/components/admin/HRAdminClient";
+import SalaryStructureFields from "@/components/admin/SalaryStructureFields";
+import { emptySalary, hasSalary, type SalaryStructure } from "@/lib/salary";
 
 interface Props { members: Profile[]; currentUser: Profile; }
 
@@ -32,6 +34,8 @@ export default function AdminClient({ members: initialMembers, currentUser }: Pr
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteName, setInviteName] = useState("");
   const [inviteRole, setInviteRole] = useState<"member" | "admin" | "hrms">("member");
+  const [inviteSalary, setInviteSalary] = useState<SalaryStructure>(() => emptySalary(new Date().toISOString().slice(0, 7)));
+  const [showInviteSalary, setShowInviteSalary] = useState(false);
   const [invitePassword, setInvitePassword] = useState("");
   const [inviteDept, setInviteDept] = useState("");
   const [inviteDesignation, setInviteDesignation] = useState("");
@@ -82,6 +86,7 @@ export default function AdminClient({ members: initialMembers, currentUser }: Pr
         employment_type: inviteEmploymentType,
         reporting_manager_id: inviteManager || null,
         access_levels: inviteAccessLevels,
+        salary: hasSalary(inviteSalary) ? inviteSalary : undefined,
       }),
     });
 
@@ -96,7 +101,11 @@ export default function AdminClient({ members: initialMembers, currentUser }: Pr
     const { data: profile } = await supabase.from("profiles").select("*").eq("id", result.user.id).single();
     if (profile) setMembers([...members, profile as Profile]);
 
-    setMessage({ type: "success", text: `User ${inviteEmail} created. They can log in immediately at bombaycontentcompany.com with the password you set.` });
+    setMessage(result.warning
+      ? { type: "error", text: result.warning }
+      : { type: "success", text: `User ${inviteEmail} created${result.salarySaved ? " with their salary structure" : ""}. They can log in immediately at bombaycontentcompany.com with the password you set.` });
+    setInviteSalary(emptySalary(new Date().toISOString().slice(0, 7)));
+    setShowInviteSalary(false);
     setSaving(false);
     setShowInvite(false);
     setInviteEmail(""); setInviteName(""); setInvitePassword(""); setInviteRole("member");
@@ -452,6 +461,18 @@ export default function AdminClient({ members: initialMembers, currentUser }: Pr
                     </div>
                   </div>
                 )}
+                <div className="border border-slate-200 rounded-xl">
+                  <button type="button" onClick={() => setShowInviteSalary(v => !v)}
+                    className="w-full flex items-center justify-between px-4 py-3 text-sm font-medium text-slate-700">
+                    <span>Salary {hasSalary(inviteSalary) && <span className="text-xs font-normal text-emerald-600">· added</span>}</span>
+                    <span className="text-xs text-slate-400">{showInviteSalary ? "Hide ▲" : "Add salary & breakdown ▼"}</span>
+                  </button>
+                  {showInviteSalary && (
+                    <div className="px-4 pb-4">
+                      <SalaryStructureFields value={inviteSalary} onChange={setInviteSalary} />
+                    </div>
+                  )}
+                </div>
               </div>
               <div className="flex gap-3 p-5 border-t border-slate-100 shrink-0">
                 <button onClick={() => setShowInvite(false)} className="flex-1 py-2.5 text-sm text-slate-600 hover:bg-slate-100 rounded-lg transition-colors">Cancel</button>

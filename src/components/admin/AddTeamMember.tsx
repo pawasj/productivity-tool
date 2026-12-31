@@ -3,6 +3,8 @@
 import { useState } from "react";
 import { UserPlus, Loader2, CheckCircle2, Copy, RefreshCw, Info } from "lucide-react";
 import type { Profile } from "@/lib/types";
+import SalaryStructureFields from "./SalaryStructureFields";
+import { emptySalary, hasSalary, type SalaryStructure } from "@/lib/salary";
 
 const EMPLOYMENT = [
   { value: "full_time", label: "Full-Time" },
@@ -24,6 +26,8 @@ const EMPTY = { full_name: "", email: "", department: "", designation: "", emplo
 export default function AddTeamMember({ members, isAdmin }: { members: Profile[]; isAdmin: boolean }) {
   const [form, setForm] = useState({ ...EMPTY });
   const [password, setPassword] = useState(tempPassword);
+  const [salary, setSalary] = useState<SalaryStructure>(() => emptySalary(new Date().toISOString().slice(0, 7)));
+  const [showSalary, setShowSalary] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [created, setCreated] = useState<{ name: string; email: string; password: string } | null>(null);
@@ -48,14 +52,18 @@ export default function AddTeamMember({ members, isAdmin }: { members: Profile[]
         designation: form.designation.trim() || null,
         employment_type: form.employment_type,
         reporting_manager_id: form.reporting_manager_id || null,
+        salary: hasSalary(salary) ? salary : undefined,
       }),
     });
     const json = await res.json().catch(() => ({}));
     setSaving(false);
     if (!res.ok || json.error) { setError(json.error || `Couldn't add (${res.status})`); return; }
+    if (json.warning) setError(json.warning);
     setCreated({ name: form.full_name.trim(), email: form.email.trim().toLowerCase(), password });
     setForm({ ...EMPTY });
     setPassword(tempPassword());
+    setSalary(emptySalary(new Date().toISOString().slice(0, 7)));
+    setShowSalary(false);
   }
 
   async function copyLogin() {
@@ -150,6 +158,24 @@ export default function AddTeamMember({ members, isAdmin }: { members: Profile[]
                 <RefreshCw className="w-4 h-4" />
               </button>
             </div>
+          </div>
+
+          <div className="border border-slate-200 rounded-xl">
+            <button type="button" onClick={() => setShowSalary(v => !v)}
+              className="w-full flex items-center justify-between px-4 py-3 text-sm font-medium text-slate-700">
+              <span>Salary {hasSalary(salary) && <span className="text-xs font-normal text-emerald-600">· added</span>}</span>
+              <span className="text-xs text-slate-400">{showSalary ? "Hide ▲" : "Add salary & breakdown ▼"}</span>
+            </button>
+            {showSalary && (
+              <div className="px-4 pb-4">
+                <SalaryStructureFields value={salary} onChange={setSalary} />
+                {!isAdmin && (
+                  <p className="text-[11px] text-slate-400 mt-3">
+                    Once saved, only admins can view or change it.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
           {error && <p className="text-sm text-rose-600">{error}</p>}

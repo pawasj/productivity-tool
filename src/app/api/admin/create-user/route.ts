@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServerSupabaseClient, createServiceRoleClient } from "@/lib/supabase-server";
+import { hasSalary, toSalaryRow } from "@/lib/salary";
 
 const ROLES = ["admin", "member", "hrms"] as const;
 
@@ -63,7 +64,29 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: `Couldn't create profile: ${profileErr.message}` }, { status: 500 });
     }
 
-    return NextResponse.json({ success: true, user: { id: data.user.id, email, full_name, role } });
+    // Optional salary structure. HRMS may set it while onboarding but can never
+    // read salaries back — the table is admin-only and this write uses the service role.
+    let salarySaved = false;
+    if (hasSalary(body.salary)) {
+      const { error: salErr } = await svc.from("salary_structures").upsert({
+        ...toSalaryRow(body.salary),
+        effective_from: body.salary.effective_from || new Date().toISOString().slice(0, 7),
+        user_id: data.user.id,
+        updated_by: user.id,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: "user_id" });
+      // The account exists either way; report the salary problem rather than undo it
+      if (salErr) {
+        return NextResponse.json({
+          success: true,
+          user: { id: data.user.id, email, full_name, role },
+          warning: `User created, but the salary couldn't be saved: ${salErr.message}`,
+        });
+      }
+      salarySaved = true;
+    }
+
+    return NextResponse.json({ success: true, salarySaved, user: { id: data.user.id, email, full_name, role } });
   } catch (err: unknown) {
     console.error("create-user error:", err);
     return NextResponse.json({ error: "Couldn't create the user" }, { status: 500 });
